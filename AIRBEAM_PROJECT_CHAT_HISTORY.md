@@ -2030,3 +2030,16 @@ x_tools_card.
      * Updated `on_router_discovered()` in default `TABLET_HOTSPOT` mode to keep the live Home Wi-Fi Android IP in `entry_ip` instead of overwriting it with `10.150.131.50`.
      * Implemented proper `FINALIZE` / `FINALIZE_OK` handshake in `PCReceiverServer._handle_control_connection()` and wrapped `FINALIZE` and `engine.execute()` in `try/except` guards so the GUI can never freeze.
      * Excluded `192.168.100.*` and `airbeam-android`/`airbeam-tablet` queries in PC `AirBeamMDNSResponder`, added QR-bit filtering (`(data[2] & 0x80) == 0`) in Android `AirBeamMdnsResponder.java`, fixed 5-second toast spam & thumbnail URL prefixing in both Web Portals, and rebuilt/packaged the signed release APK.
+
+
+24. **Fix: Multi-Photo Upload From Phone Sending Only 1 Photo (`uploadedFilesHistory` ReferenceError & iOS Shortcut Loop)**:
+   - **Root Cause 1 (Web Portal — `desktop-sender/sender.py`)**:
+     * After the first photo finished uploading in `handleFileSelect()` (on iOS, Photos returns the last-selected/newest photo first in `files[0]`), line 2974 called `uploadedFilesHistory.unshift(...)` and `renderUploadedFiles()`, neither of which was defined in `IOS_HTML_TEMPLATE`.
+     * This threw `Uncaught ReferenceError: uploadedFilesHistory is not defined`, aborting the `for` loop immediately after photo #1, leaving the progress bar frozen at 100%, and never uploading the remaining selected photos.
+   - **Root Cause 2 (iOS Share Sheet Shortcut — `generate_airbeam_shortcut()` & `AirBeam_Signed.shortcut`)**:
+     * The Apple Shortcut passed `ExtensionInput` directly to `Get Contents of URL (POST, File)` without a `Repeat with Each` loop, causing iOS Shortcuts to send only 1 photo when multiple photos were shared.
+     * Additionally, rapid unnamed uploads within the same second shared the same `int(time.time())` filename and `.part` path.
+   - **Resolutions**:
+     * Defined `let uploadedFilesHistory = [];` and `function renderUploadedFiles()` in `IOS_HTML_TEMPLATE`, added `[i/N]` multi-file progress indicator, wrapped history updates in `try/catch`, and added `finally` cleanup (`filePicker.value = ''`, `releaseWakeLock()`).
+     * Used millisecond timestamps and unique `.part` suffixes for single-shot uploads in `IPhonePortalHTTPHandler.do_POST()` to prevent collisions on rapid multi-photo batches.
+     * Wrapped `downloadurl` inside `is.workflow.actions.repeat.each` in `generate_airbeam_shortcut()` and `desktop-sender/assets/AirBeam_Signed.shortcut`.

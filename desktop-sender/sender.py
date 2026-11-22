@@ -2791,6 +2791,34 @@ IOS_HTML_TEMPLATE = r"""<!DOCTYPE html>
         let activeUploadIndex = 0;
         let activeUploadedBytes = 0;
         let resumeUploadFn = null;
+        let uploadedFilesHistory = [];
+
+        function renderUploadedFiles() {
+            try {
+                const box = document.getElementById('uploadedFilesBox');
+                const list = document.getElementById('uploadedList');
+                const badge = document.getElementById('uploadedCountBadge');
+                if (!box || !list) return;
+                if (badge) badge.innerText = uploadedFilesHistory.length.toString();
+                if (uploadedFilesHistory.length === 0) {
+                    box.style.display = 'none';
+                    list.innerHTML = '';
+                    return;
+                }
+                box.style.display = 'block';
+                const esc = (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+                list.innerHTML = uploadedFilesHistory.map(item => `
+                    <div class="file-item" style="padding:8px 12px;">
+                        <div class="file-info">
+                            <div class="file-name" title="${esc(item.name)}">✅ ${esc(item.name)}</div>
+                            <div class="file-size">${esc(item.size)} • ${esc(item.time)}</div>
+                        </div>
+                    </div>
+                `).join('');
+            } catch (e) {
+                console.error("renderUploadedFiles error:", e);
+            }
+        }
 
         function toggleUploadPauseResume() {
             const btn = document.getElementById('btnUploadPauseResume');
@@ -2857,10 +2885,13 @@ IOS_HTML_TEMPLATE = r"""<!DOCTYPE html>
             progressBox.style.display = 'block';
             await acquireWakeLock();
 
+            let completedCount = 0;
+            try {
             for (activeUploadIndex = 0; activeUploadIndex < activeUploadFiles.length; activeUploadIndex++) {
                 if (isUploadCancelled) break;
                 const file = activeUploadFiles[activeUploadIndex];
-                fileNameEl.innerText = file.name;
+                const prefix = activeUploadFiles.length > 1 ? `[${activeUploadIndex + 1}/${activeUploadFiles.length}] ` : '';
+                fileNameEl.innerText = prefix + file.name;
                 barFill.style.width = '0%';
                 percentEl.innerText = '0%';
                 activeUploadedBytes = 0;
@@ -2970,19 +3001,30 @@ IOS_HTML_TEMPLATE = r"""<!DOCTYPE html>
                 }
 
                 if (!isUploadCancelled && offset >= file.size) {
-                    showToast(`✅ ${file.name} uploaded!`);
-                    uploadedFilesHistory.unshift({
-                        name: file.name,
-                        size: (file.size / (1024 * 1024)).toFixed(1) + ' MB',
-                        time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-                    });
-                    renderUploadedFiles();
+                    completedCount++;
+                    showToast(`✅ (${completedCount}/${activeUploadFiles.length}) ${file.name} uploaded!`);
+                    try {
+                        uploadedFilesHistory.unshift({
+                            name: file.name,
+                            size: (file.size / (1024 * 1024)).toFixed(2) + ' MB',
+                            time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                        });
+                        renderUploadedFiles();
+                    } catch (histErr) {
+                        console.error("History update error:", histErr);
+                    }
                 }
             }
-
-            if (!isUploadCancelled) {
-                setTimeout(() => { progressBox.style.display = 'none'; }, 2000);
-                document.getElementById('filePicker').value = '';
+            if (!isUploadCancelled && activeUploadFiles.length > 1 && completedCount === activeUploadFiles.length) {
+                showToast(`🎉 All ${completedCount} files uploaded!`);
+            }
+            } finally {
+                if (!isUploadCancelled) {
+                    setTimeout(() => { progressBox.style.display = 'none'; }, 2000);
+                    const picker = document.getElementById('filePicker');
+                    if (picker) picker.value = '';
+                }
+                releaseWakeLock();
             }
         }
 
@@ -3694,17 +3736,27 @@ class IPhonePortalHTTPHandler(BaseHTTPRequestHandler):
                     ext = '.mov'
                 elif ct == 'image/jpeg':
                     ext = '.jpg'
+                ts_ms = int(time.time() * 1000)
                 if ext:
-                    raw_filename = f"AirBeam_Beamed_{int(time.time())}{ext}"
+                    raw_filename = f"AirBeam_Beamed_{ts_ms}{ext}"
                 else:
-                    raw_filename = f"AirBeam_Beamed_{int(time.time())}.bin"
+                    raw_filename = f"AirBeam_Beamed_{ts_ms}.bin"
 
             clean_filename = sanitize_ntfs_filename(urllib.parse.unquote(raw_filename))
             if not clean_filename:
-                clean_filename = f"AirBeam_Beamed_{int(time.time())}.bin"
+                clean_filename = f"AirBeam_Beamed_{int(time.time() * 1000)}.bin"
             filename = clean_filename
 
-            part_path = os.path.join(recv_dir, filename + ".part")
+            offset_param = query.get('offset', [None])[0]
+            if offset_param is None:
+                offset_param = self.headers.get('x-file-offset') or self.headers.get('X-File-Offset') or '-1'
+            try:
+                offset_val = int(offset_param)
+            except Exception:
+                offset_val = -1
+
+            # Use unique .part filename for single-shot uploads so concurrent/rapid multi-photo uploads never collide
+            part_path = os.path.join(recv_dir, filename + ".part") if offset_val >= 0 else os.path.join(recv_dir, f"{filename}.{uuid.uuid4().hex[:6]}.part")
             final_path = os.path.join(recv_dir, filename)
 
             base, ext = os.path.splitext(filename)
@@ -3717,14 +3769,6 @@ class IPhonePortalHTTPHandler(BaseHTTPRequestHandler):
                 self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16 * 1024 * 1024)
             except Exception:
                 pass
-
-            offset_param = query.get('offset', [None])[0]
-            if offset_param is None:
-                offset_param = self.headers.get('x-file-offset') or self.headers.get('X-File-Offset') or '-1'
-            try:
-                offset_val = int(offset_param)
-            except Exception:
-                offset_val = -1
 
             CHUNK = 2 * 1024 * 1024
             bytes_left = payload_len
@@ -3948,12 +3992,11 @@ def generate_airbeam_shortcut(port: int = 8080, host: str = "airbeam.local") -> 
         ],
         "WFWorkflowActions": [
             {
-                "WFWorkflowActionIdentifier": "is.workflow.actions.downloadurl",
+                "WFWorkflowActionIdentifier": "is.workflow.actions.repeat.each",
                 "WFWorkflowActionParameters": {
-                    "WFURL": target_url,
-                    "WFHTTPMethod": "POST",
-                    "WFHTTPBodyType": "File",
-                    "WFRequestVariable": {
+                    "GroupingIdentifier": "A1B2C3D4-E5F6-47A8-B9C0-1234567890AB",
+                    "WFControlFlowMode": 0,
+                    "WFInput": {
                         "Value": {
                             "Type": "ExtensionInput"
                         },
@@ -3962,10 +4005,32 @@ def generate_airbeam_shortcut(port: int = 8080, host: str = "airbeam.local") -> 
                 }
             },
             {
+                "WFWorkflowActionIdentifier": "is.workflow.actions.downloadurl",
+                "WFWorkflowActionParameters": {
+                    "WFURL": target_url,
+                    "WFHTTPMethod": "POST",
+                    "WFHTTPBodyType": "File",
+                    "WFRequestVariable": {
+                        "Value": {
+                            "Type": "Variable",
+                            "VariableName": "Repeat Item"
+                        },
+                        "WFSerializationType": "WFTextTokenAttachment"
+                    }
+                }
+            },
+            {
+                "WFWorkflowActionIdentifier": "is.workflow.actions.repeat.each",
+                "WFWorkflowActionParameters": {
+                    "GroupingIdentifier": "A1B2C3D4-E5F6-47A8-B9C0-1234567890AB",
+                    "WFControlFlowMode": 2
+                }
+            },
+            {
                 "WFWorkflowActionIdentifier": "is.workflow.actions.notification",
                 "WFWorkflowActionParameters": {
                     "WFNotificationActionTitle": "AirBeam",
-                    "WFNotificationActionBody": "File beamed to PC successfully!"
+                    "WFNotificationActionBody": "All files beamed to PC successfully!"
                 }
             }
         ]
