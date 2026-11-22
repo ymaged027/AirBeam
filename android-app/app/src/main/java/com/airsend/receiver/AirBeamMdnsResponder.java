@@ -155,6 +155,8 @@ public class AirBeamMdnsResponder {
 
     private boolean isAirbeamLocalQuery(byte[] data, int length) {
         if (length < 12) return false;
+        // Strictly ignore DNS responses (QR bit == 1) to prevent mDNS response echo storms with PC
+        if ((data[2] & 0x80) != 0) return false;
         String s = new String(data, 0, length, StandardCharsets.ISO_8859_1).toLowerCase();
         // If specifically for airbeam-pc, let PC respond
         if (s.contains("airbeam-pc")) return false;

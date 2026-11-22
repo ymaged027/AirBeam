@@ -609,17 +609,36 @@ def sanitize_ntfs_filename(name: str) -> str:
     return clean
 
 def get_all_local_ips() -> set:
-    ips = {"127.0.0.1", "192.168.137.1"}
+    ips = {"127.0.0.1", "0.0.0.0", "192.168.137.1"}
     try:
         host = socket.gethostname()
         for ip in socket.gethostbyname_ex(host)[2]:
-            if ip and not ip.startswith("192.168.100."):
+            if ip:
                 ips.add(ip)
     except Exception:
         pass
     try:
+        for item in socket.getaddrinfo(socket.gethostname(), None):
+            if item[0] == socket.AF_INET and item[4][0]:
+                ips.add(item[4][0])
+    except Exception:
+        pass
+    try:
+        GetIpAddrTable = ctypes.windll.iphlpapi.GetIpAddrTable
+        buf = ctypes.create_string_buffer(65536)
+        size = wintypes.ULONG(65536)
+        if GetIpAddrTable(buf, ctypes.byref(size), 0) == 0:
+            num = struct.unpack_from('I', buf.raw, 0)[0]
+            for i in range(num):
+                offset = 4 + i * 24
+                ip = socket.inet_ntoa(buf.raw[offset:offset+4])
+                if ip:
+                    ips.add(ip)
+    except Exception:
+        pass
+    try:
         local = get_local_ip()
-        if local and not local.startswith("192.168.100."):
+        if local:
             ips.add(local)
     except Exception:
         pass
@@ -1012,40 +1031,65 @@ def get_connected_hotspot_client_ips():
     return ips
 
 def find_hotspot_device_ip():
-    """Finds the tablet's IP on dynamic Wi-Fi gateway, 192.168.43.1, or 192.168.137.x."""
+    """Finds the Android device's IP on dynamic Wi-Fi gateway, 192.168.43.1, 192.168.137.x, or LAN mDNS (strictly excluding this PC's own IPs)."""
+    local_ips = get_all_local_ips()
     probe_candidates = []
     gw = get_wifi_gateway_ip()
-    if gw and gw not in probe_candidates and not gw.startswith(('127.', '169.254.', '0.')):
+    if gw and gw not in local_ips and gw not in probe_candidates and not gw.startswith(('127.', '169.254.', '0.', '192.168.100.')):
         probe_candidates.append(gw)
 
     for ip in ("192.168.43.1", "10.150.131.50"):
-        if ip not in probe_candidates:
+        if ip not in local_ips and ip not in probe_candidates:
             probe_candidates.append(ip)
 
-    try:
-        mdns = socket.gethostbyname("airbeam.local")
-        # Filter out cellular carrier IPs (like 10.213.x.x)
-        if mdns and mdns not in probe_candidates and not mdns.startswith(('127.', '169.254.', '0.')):
-            if mdns.startswith(('192.168.', '172.20.10.')) or mdns == "10.150.131.50":
-                probe_candidates.append(mdns)
-    except Exception:
-        pass
+    for mdns_host in ("airbeam-android.local", "airbeam-tablet.local", "airbeam.local"):
+        try:
+            mdns = socket.gethostbyname(mdns_host)
+            # Strictly reject this PC's own IPs and loopback/link-local/carrier IPs
+            if mdns and mdns not in local_ips and mdns not in probe_candidates and not mdns.startswith(('127.', '169.254.', '0.', '192.168.100.')):
+                if mdns.startswith(('192.168.', '172.20.10.')) or mdns == "10.150.131.50":
+                    probe_candidates.append(mdns)
+        except Exception:
+            pass
 
+    # Probe NIO_PORT (7777) only so home Wi-Fi routers (often open on 8080) are never mistaken for Android
     for tip in probe_candidates:
-        for port in (NIO_PORT, 8080):
-            try:
-                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                s.settimeout(0.25)
-                if s.connect_ex((tip, port)) == 0:
-                    s.close()
-                    return tip
+        if tip in local_ips:
+            continue
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.settimeout(0.25)
+            if s.connect_ex((tip, NIO_PORT)) == 0:
                 s.close()
-            except Exception:
-                pass
+                return tip
+            s.close()
+        except Exception:
+            pass
+
+    # Only scan 192.168.137.x when Windows Mobile Hotspot adapter is actually active
+    has_win_hotspot = False
+    try:
+        GetIpAddrTable = ctypes.windll.iphlpapi.GetIpAddrTable
+        buf = ctypes.create_string_buffer(65536)
+        size = wintypes.ULONG(65536)
+        if GetIpAddrTable(buf, ctypes.byref(size), 0) == 0:
+            num = struct.unpack_from('I', buf.raw, 0)[0]
+            for i in range(num):
+                ip = socket.inet_ntoa(buf.raw[4 + i * 24 : 8 + i * 24])
+                if ip == "192.168.137.1":
+                    has_win_hotspot = True
+                    break
+    except Exception:
+        has_win_hotspot = True
+
+    if not has_win_hotspot:
+        return None
 
     # 1. First probe any IPs in Windows ARP table for 192.168.137.x
     clients = get_connected_hotspot_client_ips()
     for ip in clients:
+        if ip in local_ips:
+            continue
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             s.settimeout(0.20)
@@ -1072,7 +1116,7 @@ def find_hotspot_device_ip():
     test_ips = [f"192.168.137.{i}" for i in range(2, 255)]
     with ThreadPoolExecutor(max_workers=60) as pool:
         for res in pool.map(probe, test_ips):
-            if res:
+            if res and res not in local_ips:
                 return res
     return None
 
@@ -2459,10 +2503,12 @@ IOS_HTML_TEMPLATE = r"""<!DOCTYPE html>
         let currentPcClipboard = "";
         let currentTargetDevice = 'pc'; // 'pc' or 'tablet'
         let detectedDevices = null;
+        let initialTargetApplied = false;
 
         function getTargetBaseUrl() {
-            if (!detectedDevices || !detectedDevices.peer) return '';
-            if ((currentTargetDevice === 'tablet' || currentTargetDevice === 'android') && detectedDevices.peer && (detectedDevices.peer.type === 'tablet' || detectedDevices.peer.type === 'android')) {
+            if (!detectedDevices || !detectedDevices.peer || !detectedDevices.peer.ip) return '';
+            if (detectedDevices.current && detectedDevices.peer.ip === detectedDevices.current.ip) return '';
+            if ((currentTargetDevice === 'tablet' || currentTargetDevice === 'android') && (detectedDevices.peer.type === 'tablet' || detectedDevices.peer.type === 'android')) {
                 return 'http://' + detectedDevices.peer.ip + ':' + (detectedDevices.peer.port || 8080);
             }
             return '';
@@ -2474,22 +2520,30 @@ IOS_HTML_TEMPLATE = r"""<!DOCTYPE html>
                 if (!res.ok) return;
                 detectedDevices = await res.json();
                 const bar = document.getElementById('deviceSwitcherBar');
-                if (detectedDevices && detectedDevices.peer) {
+                if (detectedDevices && detectedDevices.peer && detectedDevices.peer.ip && (!detectedDevices.current || detectedDevices.peer.ip !== detectedDevices.current.ip)) {
                     bar.style.display = 'flex';
                     const pcName = (detectedDevices.current && detectedDevices.current.type === 'pc') ? detectedDevices.current.name : 'Windows PC';
                     const tabletName = (detectedDevices.peer && (detectedDevices.peer.type === 'tablet' || detectedDevices.peer.type === 'android')) ? detectedDevices.peer.name : 'Android Device';
                     document.getElementById('pillPCLabel').innerText = pcName;
                     document.getElementById('pillTabletLabel').innerText = tabletName;
 
-                    const saved = localStorage.getItem('airbeam_target_device');
-                    if (saved === 'pc' || saved === 'tablet') {
-                        switchTargetDevice(saved, false);
+                    if (!initialTargetApplied) {
+                        initialTargetApplied = true;
+                        const saved = localStorage.getItem('airbeam_target_device');
+                        if (saved === 'pc' || saved === 'tablet' || saved === 'android') {
+                            switchTargetDevice(saved, false, true);
+                        }
+                    }
+                } else {
+                    if (bar) bar.style.display = 'none';
+                    if (currentTargetDevice !== 'pc') {
+                        currentTargetDevice = 'pc';
                     }
                 }
             } catch (e) {}
         }
 
-        function switchTargetDevice(target, save) {
+        function switchTargetDevice(target, save, silent) {
             if (save === undefined) save = true;
             currentTargetDevice = target;
             if (save) {
@@ -2507,14 +2561,14 @@ IOS_HTML_TEMPLATE = r"""<!DOCTYPE html>
                 if (uploadTitle) uploadTitle.innerText = '📸 Send to Android';
                 if (stagedTitle) stagedTitle.innerText = '📥 Files from Android';
                 if (targetStatusText) targetStatusText.innerText = '● Android Selected';
-                showToast('Target: Android');
+                if (!silent) showToast('Target: Android');
             } else {
                 if (pillPC) pillPC.classList.add('active');
                 if (pillTablet) pillTablet.classList.remove('active');
                 if (uploadTitle) uploadTitle.innerText = '📸 Send to Windows PC';
                 if (stagedTitle) stagedTitle.innerText = '📥 Files from Windows PC';
                 if (targetStatusText) targetStatusText.innerText = '● Windows PC Selected';
-                showToast('Target: Windows PC');
+                if (!silent) showToast('Target: Windows PC');
             }
             fetchFiles();
             fetchClipboard();
@@ -2556,7 +2610,7 @@ IOS_HTML_TEMPLATE = r"""<!DOCTYPE html>
             let html = '';
             stagedFiles.forEach(f => {
                 const thumbHtml = f.thumb_url
-                    ? `<img src="${f.thumb_url}" loading="lazy" style="width:48px;height:48px;object-fit:cover;border-radius:8px;flex-shrink:0;border:1px solid rgba(255,255,255,0.15);" alt="thumb" onerror="this.style.display='none'">`
+                    ? `<img src="${(getTargetBaseUrl() || '') + f.thumb_url}" loading="lazy" style="width:48px;height:48px;object-fit:cover;border-radius:8px;flex-shrink:0;border:1px solid rgba(255,255,255,0.15);" alt="thumb" onerror="this.style.display='none'">`
                     : '';
                 html += `
                     <div class="file-item">
@@ -3164,17 +3218,34 @@ class IPhonePortalHTTPHandler(BaseHTTPRequestHandler):
             return
 
         elif clean_path in ('/api/devices', '/api/peers'):
-            tablet_ip = getattr(self.app, "target_ip", None) or getattr(self.app, "discovered_ip", None)
-            if not tablet_ip or tablet_ip.startswith("Searching") or tablet_ip.startswith("127."):
-                try:
-                    e_ip = self.app.entry_ip.get().strip()
-                    if e_ip and not e_ip.startswith("Searching") and not e_ip.startswith("127.") and len(e_ip.split('.')) == 4:
-                        tablet_ip = e_ip
-                except Exception:
-                    pass
+            local_ips = get_all_local_ips()
+            pc_ip = get_local_ip()
+            if pc_ip and not pc_ip.startswith("127."):
+                self.app.local_ip = pc_ip
+            else:
+                pc_ip = getattr(self.app, "local_ip", None) or "127.0.0.1"
+            local_ips.add(pc_ip)
 
-            is_valid_tablet = bool(tablet_ip and len(tablet_ip.split('.')) == 4 and not tablet_ip.startswith("127."))
-            pc_ip = getattr(self.app, "local_ip", None) or "127.0.0.1"
+            tablet_ip = None
+            for cand in (
+                getattr(self.app, "target_ip", None),
+                getattr(self.app, "discovered_ip", None),
+                getattr(self.app, "entry_ip", None).get().strip() if hasattr(self.app, "entry_ip") else None,
+                getattr(self.app, "tablet_router_ip", None),
+            ):
+                if (
+                    cand
+                    and len(cand.split('.')) == 4
+                    and not cand.startswith(("Searching", "127.", "169.254.", "192.168.100."))
+                    and cand not in local_ips
+                ):
+                    # Skip default placeholder 10.150.131.50 unless PC is actually on the 10.150. subnet
+                    if cand == "10.150.131.50" and not pc_ip.startswith("10.150."):
+                        continue
+                    tablet_ip = cand
+                    break
+
+            is_valid_tablet = bool(tablet_ip and tablet_ip not in local_ips)
             try: srv_port = self.server.server_address[1]
             except Exception: srv_port = 8080
 
@@ -3954,7 +4025,7 @@ class AirBeamMDNSResponder:
                     mask_bytes = buf.raw[offset+8:offset+12]
                     ip = socket.inet_ntoa(addr_bytes)
                     mask = socket.inet_ntoa(mask_bytes)
-                    if not ip.startswith(('127.', '169.254.', '0.')):
+                    if not ip.startswith(('127.', '169.254.', '0.', '192.168.100.')):
                         res.append((ip, mask))
         except Exception:
             pass
@@ -3964,7 +4035,7 @@ class AirBeamMDNSResponder:
                 for item in socket.getaddrinfo(socket.gethostname(), None):
                     if item[0] == socket.AF_INET:
                         ip = item[4][0]
-                        if not ip.startswith(('127.', '169.254.', '0.')):
+                        if not ip.startswith(('127.', '169.254.', '0.', '192.168.100.')):
                             res.append((ip, '255.255.255.0'))
             except Exception:
                 pass
@@ -4093,6 +4164,8 @@ class AirBeamMDNSResponder:
                     data, addr = self.sock_mdns.recvfrom(2048)
                     if len(data) >= 12 and (struct.unpack('!H', data[2:4])[0] & 0x8000) == 0:
                         lower = data.lower()
+                        if b'airbeam-android' in lower or b'airbeam-tablet' in lower:
+                            continue
                         if b'airbeam' in lower and b'local' in lower:
                             qid = data[:2]
                             client_ip = addr[0]
@@ -4319,7 +4392,28 @@ class PCReceiverServer:
                     os.path.basename(dest_path), filesize, addr[0]
                 ))
 
-            self.active_transfers[transfer_id]["done_event"].wait(timeout=3600.0)
+            # Wait for client FINALIZE / CANCEL frame (or done_event) and reply FINALIZE_OK cleanly
+            try:
+                sock.settimeout(300.0)
+                fin_len_bytes = self._read_exact(sock, 4)
+                fin_len = struct.unpack("!I", fin_len_bytes)[0]
+                if 0 < fin_len <= 1024 * 1024:
+                    fin_json_bytes = self._read_exact(sock, fin_len)
+                    fin_msg = json.loads(fin_json_bytes.decode("utf-8", errors="replace"))
+                    fin_action = str(fin_msg.get("action", "")).upper()
+                    if fin_action == "FINALIZE":
+                        with self.transfers_lock:
+                            t_obj = self.active_transfers.get(transfer_id)
+                        if t_obj:
+                            t_obj["done_event"].wait(timeout=30.0)
+                        sock.sendall(b"FINALIZE_OK\n")
+                    elif fin_action == "CANCEL":
+                        sock.sendall(b"CANCEL_OK\n")
+            except Exception:
+                with self.transfers_lock:
+                    t_obj = self.active_transfers.get(transfer_id)
+                if t_obj:
+                    t_obj["done_event"].wait(timeout=5.0)
 
             try:
                 sock.close()
@@ -4731,21 +4825,27 @@ class HighSpeedTransferEngine:
                 continue
 
             # 3. Finalize on Control Socket
-            if not self.cancel_event.is_set():
-                fin_payload = json.dumps({"action": "FINALIZE", "transfer_id": transfer_id}).encode("utf-8")
-                ctrl_fin = struct.pack("!I", len(fin_payload)) + fin_payload
-                ctrl_sock.sendall(ctrl_fin)
-                fin_resp = ctrl_sock.recv(1024)
-                if b"FINALIZE_OK" not in fin_resp:
-                    errors.append(f"{filename}: Finalize failed: {fin_resp}")
-            else:
-                try:
+            try:
+                if not self.cancel_event.is_set():
+                    ctrl_sock.settimeout(30.0)
+                    fin_payload = json.dumps({"action": "FINALIZE", "transfer_id": transfer_id}).encode("utf-8")
+                    ctrl_fin = struct.pack("!I", len(fin_payload)) + fin_payload
+                    ctrl_sock.sendall(ctrl_fin)
+                    fin_resp = ctrl_sock.recv(1024)
+                    if b"FINALIZE_OK" not in fin_resp:
+                        errors.append(f"{filename}: Finalize failed: {fin_resp.decode('utf-8', errors='replace')}")
+                else:
                     cancel_payload = json.dumps({"action": "CANCEL", "transfer_id": transfer_id}).encode("utf-8")
                     ctrl_cancel = struct.pack("!I", len(cancel_payload)) + cancel_payload
                     ctrl_sock.sendall(ctrl_cancel)
+            except Exception as fin_ex:
+                if not self.cancel_event.is_set():
+                    errors.append(f"{filename}: Finalize connection error: {fin_ex}")
+            finally:
+                try:
+                    ctrl_sock.close()
                 except Exception:
                     pass
-            ctrl_sock.close()
 
         overall_duration = max(0.01, time.time() - overall_start_time)
         overall_avg_speed = sent_total_bytes / overall_duration if overall_duration > 0 else 0.0
@@ -5809,6 +5909,8 @@ class AirBeamSenderApp(BaseTkApp):
                 try:
                     cur_prof = get_current_wifi_profile() or "Wi-Fi"
                     cur_ip = get_local_ip()
+                    if cur_ip and not cur_ip.startswith(("127.", "169.254.", "192.168.100.")):
+                        self.local_ip = cur_ip
                     if getattr(self, "_last_telem_opt3_ip", None) != cur_ip:
                         self._last_telem_opt3_ip = cur_ip
                         self.lbl_opt3_status.config(text=f"✅ Active on Wi-Fi: {cur_prof}  •  PC IP: {cur_ip}")
@@ -5897,22 +5999,24 @@ class AirBeamSenderApp(BaseTkApp):
 
             for _ in range(16):
                 time.sleep(0.5)
+                local_ips = get_all_local_ips()
                 gw = get_wifi_gateway_ip()
                 probe_candidates = []
-                if gw and gw not in probe_candidates:
+                if gw and gw not in local_ips and gw not in probe_candidates:
                     probe_candidates.append(gw)
                 for tip in ("192.168.43.1", "10.150.131.50"):
-                    if tip not in probe_candidates:
+                    if tip not in local_ips and tip not in probe_candidates:
                         probe_candidates.append(tip)
-                try:
-                    mdns = socket.gethostbyname("airbeam.local")
-                    if mdns and mdns not in probe_candidates:
-                        probe_candidates.append(mdns)
-                except Exception:
-                    pass
+                for mh in ("airbeam-android.local", "airbeam-tablet.local", "airbeam.local"):
+                    try:
+                        mdns = socket.gethostbyname(mh)
+                        if mdns and mdns not in local_ips and mdns not in probe_candidates:
+                            probe_candidates.append(mdns)
+                    except Exception:
+                        pass
 
                 for tip in probe_candidates:
-                    for port in (NIO_PORT, 8080):
+                    for port in (NIO_PORT,):
                         try:
                             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                             s.settimeout(0.3)
@@ -7262,7 +7366,13 @@ class AirBeamSenderApp(BaseTkApp):
             self.pc_pause_event,
             self.pc_cancel_event
         )
-        threading.Thread(target=engine.execute, daemon=True).start()
+        def pc_runner():
+            try:
+                engine.execute()
+            except Exception as ex:
+                log_error_to_file("PC_SEND_ERROR", traceback.format_exc())
+                self.on_pc_transfer_complete(len(self.pc_selected_files), 1, [str(ex)], 0, 0.0, 0.0, 0.0)
+        threading.Thread(target=pc_runner, daemon=True).start()
 
     def toggle_pc_pause(self):
         if self.pc_pause_event.is_set():
@@ -9144,17 +9254,23 @@ class AirBeamSenderApp(BaseTkApp):
                 except Exception:
                     pass
 
-                # 4. Check for connected hotspot tablet on 192.168.43.1 or 192.168.137.*
+                # 4. Check for connected Android device (strictly excluding this PC's own IPs)
                 if not self.is_sending:
                     try:
+                        all_local_now = get_all_local_ips()
                         hip = find_hotspot_device_ip()
-                        if hip:
+                        if hip and hip not in all_local_now:
                             current_val = self.entry_ip.get().strip()
-                            if current_val != hip or self.hotspot_state != "CONNECTED":
-                                if hip == "192.168.43.1":
-                                    self.after(0, lambda ip=hip: self.on_tablet_hotspot_ready("samsung SM-T505N", ip))
-                                else:
-                                    self.after(0, lambda ip=hip: self.on_hotspot_ready("samsung SM-T505N", ip))
+                            if hip.startswith("192.168.43.") or hip.startswith("10.150."):
+                                if current_val != hip or self.hotspot_state != "CONNECTED":
+                                    self.after(0, lambda ip=hip: self.on_tablet_hotspot_ready("Android Device", ip))
+                            elif hip.startswith("192.168.137."):
+                                if current_val != hip or self.hotspot_state != "CONNECTED":
+                                    self.after(0, lambda ip=hip: self.on_hotspot_ready("Android Device", ip))
+                            else:
+                                self.tablet_router_ip = hip
+                                if current_val != hip:
+                                    self.after(0, lambda ip=hip: self.on_router_discovered("Android Device", ip))
                     except Exception:
                         pass
 
@@ -9188,16 +9304,17 @@ class AirBeamSenderApp(BaseTkApp):
             cur_wifi = get_current_wifi_connection()
             if (cur_wifi and cur_wifi.lower() == "airbeam") or getattr(self, "connected_to_airbeam", False) or self.hotspot_state == "CONNECTED":
                 return
-            # Tablet is on router, but user chose Tablet Hotspot! Do NOT start laptop hotspot!
+            # Android found on Home Wi-Fi router: populate its live IP so sending works immediately,
+            # while still letting the user flip the 5 GHz Hotspot toggle anytime!
+            self.tablet_router_ip = ip
             current = self.entry_ip.get().strip()
-            if not current or current.startswith("Searching") or current == ip:
+            if not current or current.startswith("Searching") or current == "10.150.131.50" or current in get_all_local_ips() or current != ip:
                 self.entry_ip.delete(0, tk.END)
-                self.entry_ip.insert(0, "10.150.131.50")
-            if self.hotspot_state != "CONNECTED":
-                self.lbl_device_status.config(
-                    text=f"📱 Found {model} on router. To use 5 GHz Hotspot: Turn ON Hotspot on Android & connect PC Wi-Fi to it.",
-                    style="StatusPending.TLabel"
-                )
+                self.entry_ip.insert(0, ip)
+            self.lbl_device_status.config(
+                text=f"🏠 Found {model} on Home Wi-Fi ({ip}) — Ready to beam! (Or turn ON Android Hotspot for 5 GHz)",
+                style="StatusSuccess.TLabel"
+            )
 
     def trigger_hotspot_handover(self, preferred_band=None):
         self.hotspot_state = "IDLE"
@@ -9314,26 +9431,31 @@ class AirBeamSenderApp(BaseTkApp):
         mode = self.connection_mode.get()
 
         def worker():
+            local_ips = get_all_local_ips()
             cur_wifi = get_current_wifi_connection()
-            is_on_airbeam = (cur_wifi and cur_wifi.lower() == "airbeam") or getattr(self, "connected_to_airbeam", False) or (mode == "TABLET_HOTSPOT")
+            is_on_airbeam = bool((cur_wifi and cur_wifi.lower() == "airbeam") or getattr(self, "connected_to_airbeam", False))
 
-            # Collect candidates in priority order
+            # Collect candidates in priority order (strictly excluding this PC's own local IPs)
             candidates = []
+            router_ip = getattr(self, "tablet_router_ip", None)
+            if router_ip and router_ip not in local_ips and router_ip != "10.150.131.50":
+                candidates.append(router_ip)
             gw = get_wifi_gateway_ip()
-            if gw and gw not in candidates:
+            if gw and gw not in local_ips and gw not in candidates:
                 candidates.append(gw)
-            if "192.168.43.1" not in candidates:
+            if "192.168.43.1" not in local_ips and "192.168.43.1" not in candidates:
                 candidates.append("192.168.43.1")
-            try:
-                mdns = socket.gethostbyname("airbeam.local")
-                if mdns and mdns not in candidates:
-                    candidates.append(mdns)
-            except Exception:
-                pass
-            if "10.150.131.50" not in candidates:
+            for mh in ("airbeam-android.local", "airbeam-tablet.local", "airbeam.local"):
+                try:
+                    mdns = socket.gethostbyname(mh)
+                    if mdns and mdns not in local_ips and mdns not in candidates and not mdns.startswith(("127.", "169.254.", "192.168.100.")):
+                        candidates.append(mdns)
+                except Exception:
+                    pass
+            if "10.150.131.50" not in local_ips and "10.150.131.50" not in candidates:
                 candidates.append("10.150.131.50")
 
-            if target and not target.startswith("Searching") and len(target.split('.')) == 4:
+            if target and not target.startswith("Searching") and len(target.split('.')) == 4 and target not in local_ips:
                 # Prioritize testing target directly!
                 candidates.insert(0, target)
 
@@ -9342,7 +9464,9 @@ class AirBeamSenderApp(BaseTkApp):
             found_rtt = 0.0
 
             for cand in candidates:
-                for port in (NIO_PORT, 8080):
+                if cand in local_ips:
+                    continue
+                for port in (NIO_PORT,):
                     try:
                         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                         s.settimeout(0.4)
@@ -9468,37 +9592,48 @@ class AirBeamSenderApp(BaseTkApp):
 
         def runner():
             nonlocal target
+            local_ips = get_all_local_ips()
             connected = False
-            # 1. Proactively test target in background thread (never freezes Tkinter GUI!)
-            try:
-                test_s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                test_s.settimeout(1.5)
-                err = test_s.connect_ex((target, NIO_PORT))
-                test_s.close()
-                if err == 0:
-                    connected = True
-            except Exception:
-                pass
 
-            # 2. If target failed, try finding hotspot IP in background
+            # 1. Proactively test target in background thread — NEVER allow sending to this PC itself!
+            if target and target not in local_ips:
+                try:
+                    test_s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    test_s.settimeout(1.5)
+                    err = test_s.connect_ex((target, NIO_PORT))
+                    test_s.close()
+                    if err == 0:
+                        connected = True
+                except Exception:
+                    pass
+
+            # 2. If target failed (or was accidentally this PC's own IP), try discovered Android IPs
             if not connected:
+                fallback_ips = []
+                r_ip = getattr(self, "tablet_router_ip", None)
+                if r_ip and r_ip not in local_ips and r_ip != "10.150.131.50":
+                    fallback_ips.append(r_ip)
                 hip = find_hotspot_device_ip()
-                if hip and hip != target:
+                if hip and hip not in local_ips and hip not in fallback_ips:
+                    fallback_ips.append(hip)
+
+                for cand_ip in fallback_ips:
                     try:
                         test_s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                         test_s.settimeout(1.5)
-                        if test_s.connect_ex((hip, NIO_PORT)) == 0:
+                        if test_s.connect_ex((cand_ip, NIO_PORT)) == 0:
                             test_s.close()
-                            target = hip
+                            target = cand_ip
                             connected = True
-                            self.after(0, lambda h=hip: (
+                            is_hs = cand_ip.startswith(("192.168.43.", "192.168.137.", "10.150."))
+                            st_txt = f"🚀 Direct Hotspot Active: ({cand_ip}) — 50-95+ MB/s Active!" if is_hs else f"🏠 Home Wi-Fi: Connected to Android ({cand_ip})"
+                            st_sty = "StatusHotspot.TLabel" if is_hs else "StatusSuccess.TLabel"
+                            self.after(0, lambda h=cand_ip, t=st_txt, st=st_sty: (
                                 self.entry_ip.delete(0, tk.END),
                                 self.entry_ip.insert(0, h),
-                                self.lbl_device_status.config(
-                                    text=f"🚀 Direct Hotspot Active: ({h}) — 50-95+ MB/s Active!",
-                                    style="StatusHotspot.TLabel"
-                                )
+                                self.lbl_device_status.config(text=t, style=st)
                             ))
+                            break
                         else:
                             test_s.close()
                     except Exception:
@@ -9512,7 +9647,7 @@ class AirBeamSenderApp(BaseTkApp):
                     self.lbl_progress.config(text="Ready to beam"),
                     messagebox.showerror(
                         "Cannot Connect",
-                        f"Cannot connect to {target}:7777.\n\n"
+                        f"Cannot connect to Android device ({target}:7777).\n\n"
                         "1. Make sure AirBeam Receiver is OPEN on your Android screen.\n"
                         "2. Ensure PC and Android are connected to the same Wi-Fi or Android hotspot.\n"
                         "3. Check the IP shown on your Android's AirBeam screen."
@@ -9521,14 +9656,18 @@ class AirBeamSenderApp(BaseTkApp):
                 self.is_sending = False
                 return
 
-            engine = HighSpeedTransferEngine(
-                target, self.selected_files,
-                self.on_transfer_progress,
-                self.on_transfer_complete,
-                self.pause_event,
-                self.cancel_event
-            )
-            engine.execute()
+            try:
+                engine = HighSpeedTransferEngine(
+                    target, self.selected_files,
+                    self.on_transfer_progress,
+                    self.on_transfer_complete,
+                    self.pause_event,
+                    self.cancel_event
+                )
+                engine.execute()
+            except Exception as ex:
+                log_error_to_file("TRANSFER_THREAD_ERROR", traceback.format_exc())
+                self.on_transfer_complete(len(self.selected_files), 1, [f"Unexpected error: {ex}"], 0, 0.0, 0.0, 0.0)
 
         threading.Thread(target=runner, daemon=True).start()
 

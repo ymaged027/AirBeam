@@ -393,9 +393,11 @@ public class WebPortalHtml {
 "        let currentAndroidClipboard = '';\n" +
 "        let currentTargetDevice = 'tablet';\n" +
 "        let detectedDevices = null;\n" +
+"        let initialTargetApplied = false;\n" +
 "\n" +
 "        function getTargetBaseUrl() {\n" +
-"            if (!detectedDevices || !detectedDevices.peer) return '';\n" +
+"            if (!detectedDevices || !detectedDevices.peer || !detectedDevices.peer.ip) return '';\n" +
+"            if (detectedDevices.current && detectedDevices.peer.ip === detectedDevices.current.ip) return '';\n" +
 "            if (detectedDevices.current && (detectedDevices.current.type === 'tablet' || detectedDevices.current.type === 'android') && currentTargetDevice === 'pc') {\n" +
 "                return 'http://' + detectedDevices.peer.ip + ':' + (detectedDevices.peer.port || 8080);\n" +
 "            }\n" +
@@ -411,21 +413,26 @@ public class WebPortalHtml {
 "                if (!res.ok) return;\n" +
 "                detectedDevices = await res.json();\n" +
 "                const bar = document.getElementById('deviceSwitcherBar');\n" +
-"                if (detectedDevices && detectedDevices.peer) {\n" +
+"                if (detectedDevices && detectedDevices.peer && detectedDevices.peer.ip && (!detectedDevices.current || detectedDevices.peer.ip !== detectedDevices.current.ip)) {\n" +
 "                    bar.style.display = 'flex';\n" +
 "                    const tabletName = (detectedDevices.current && (detectedDevices.current.type === 'tablet' || detectedDevices.current.type === 'android')) ? detectedDevices.current.name : (detectedDevices.peer.name || 'Android Device');\n" +
 "                    const pcName = (detectedDevices.current && detectedDevices.current.type === 'pc') ? detectedDevices.current.name : (detectedDevices.peer.name || 'Windows PC');\n" +
 "                    document.getElementById('pillTabletLabel').innerText = tabletName;\n" +
 "                    document.getElementById('pillPCLabel').innerText = pcName;\n" +
-"                    const saved = localStorage.getItem('airbeam_target_device');\n" +
-"                    if (saved === 'pc' || saved === 'tablet' || saved === 'android') {\n" +
-"                        switchTargetDevice(saved, false);\n" +
+"                    if (!initialTargetApplied) {\n" +
+"                        initialTargetApplied = true;\n" +
+"                        const saved = localStorage.getItem('airbeam_target_device');\n" +
+"                        if (saved === 'pc' || saved === 'tablet' || saved === 'android') {\n" +
+"                            switchTargetDevice(saved, false, true);\n" +
+"                        }\n" +
 "                    }\n" +
+"                } else {\n" +
+"                    if (bar) bar.style.display = 'none';\n" +
 "                }\n" +
 "            } catch (e) {}\n" +
 "        }\n" +
 "\n" +
-"        function switchTargetDevice(target, save) {\n" +
+"        function switchTargetDevice(target, save, silent) {\n" +
 "            if (save === undefined) save = true;\n" +
 "            currentTargetDevice = target;\n" +
 "            if (save) {\n" +
@@ -443,14 +450,14 @@ public class WebPortalHtml {
 "                if (uploadTitle) uploadTitle.innerText = '📤 Send Files to Windows PC';\n" +
 "                if (stagedTitle) stagedTitle.innerText = '📥 Files from Windows PC';\n" +
 "                if (targetStatusText) targetStatusText.innerText = '● Windows PC Selected';\n" +
-"                showToast('Target: Windows PC');\n" +
+"                if (!silent) showToast('Target: Windows PC');\n" +
 "            } else {\n" +
 "                if (pillTablet) pillTablet.classList.add('active');\n" +
 "                if (pillPC) pillPC.classList.remove('active');\n" +
 "                if (uploadTitle) uploadTitle.innerText = '📤 Send Files to Android';\n" +
 "                if (stagedTitle) stagedTitle.innerText = '📥 Files from Android';\n" +
 "                if (targetStatusText) targetStatusText.innerText = '● Android Selected';\n" +
-"                showToast('Target: Android Device');\n" +
+"                if (!silent) showToast('Target: Android Device');\n" +
 "            }\n" +
 "            fetchFiles();\n" +
 "            fetchClipboard();\n" +
@@ -486,7 +493,7 @@ public class WebPortalHtml {
 "            let html = '';\n" +
 "            stagedFiles.forEach(f => {\n" +
 "                const thumbHtml = f.thumb_url\n" +
-"                    ? `<img src=\"${f.thumb_url}\" loading=\"lazy\" style=\"width:48px;height:48px;object-fit:cover;border-radius:8px;flex-shrink:0;border:1px solid rgba(255,255,255,0.15);\" alt=\"thumb\" onerror=\"this.style.display='none'\">`\n" +
+"                    ? `<img src=\"${(getTargetBaseUrl() || '') + f.thumb_url}\" loading=\"lazy\" style=\"width:48px;height:48px;object-fit:cover;border-radius:8px;flex-shrink:0;border:1px solid rgba(255,255,255,0.15);\" alt=\"thumb\" onerror=\"this.style.display='none'\">`\n" +
 "                    : '';\n" +
 "                const dlUrl = getTargetBaseUrl() ? (getTargetBaseUrl() + '/download?id=' + f.index) : ('/download/' + f.index);\n" +
 "                html += `\n" +
