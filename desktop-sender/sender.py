@@ -2383,6 +2383,14 @@ IOS_HTML_TEMPLATE = r"""<!DOCTYPE html>
         <a href="https://www.icloud.com/shortcuts/64fb6a4308124708937953f6fd8f9f62" class="btn" style="background:linear-gradient(135deg, #8B5CF6, #6D28D9);color:#fff;font-weight:700;box-shadow:0 4px 18px rgba(139,92,246,0.45);font-size:15px;padding:14px 16px;text-align:center;text-decoration:none;">
             📥 Download AirBeam Shortcut
         </a>
+        <details style="margin-top:10px;background:rgba(15,23,42,0.65);border:1px solid rgba(139,92,246,0.3);border-radius:10px;padding:8px 12px;font-size:12px;color:#E2E8F0;">
+            <summary style="cursor:pointer;font-weight:600;color:#C084FC;">📸 Sending multiple photos via Shortcut? (10-sec iPhone fix)</summary>
+            <ol style="margin:8px 0 2px;padding-left:18px;line-height:1.6;color:#CBD5E1;">
+                <li>Open the <strong>Shortcuts</strong> app on your iPhone &amp; tap <strong>•••</strong> on <strong>Air beam To Pc</strong>.</li>
+                <li>Search for <strong>Make Archive</strong> and drag it <strong>above</strong> <em>Get Contents of URL</em> (it says <em>Make .zip archive from Shortcut Input</em>).</li>
+                <li>Inside <em>Get Contents of URL</em>, tap <strong>Shortcut Input</strong> (next to File), clear it, and select <strong>Archive</strong>, then tap <strong>Done</strong>! AirBeam PC will auto-unpack all your photos with original filenames.</li>
+            </ol>
+        </details>
     </div>
 
     <!-- ⚡ AirBeam Multi-Device Switcher -->
@@ -2897,16 +2905,19 @@ IOS_HTML_TEMPLATE = r"""<!DOCTYPE html>
                 activeUploadedBytes = 0;
 
                 let offset = 0;
+                let sentOnce = false;
+                let fileSucceeded = false;
                 let lastTime = Date.now();
                 let lastLoaded = 0;
 
-                while (offset < file.size && !isUploadCancelled) {
+                while ((offset < file.size || !sentOnce) && !isUploadCancelled) {
                     const currentOffset = offset;
                     const isResume = (currentOffset > 0);
                     const bodyToSend = isResume ? file.slice(currentOffset) : file;
 
                     const chunkOk = await new Promise((resolve) => {
                         let innerResolved = false;
+                        let retryCount = 0;
 
                         function doSend() {
                             if (isUploadCancelled) {
@@ -2918,9 +2929,10 @@ IOS_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
                             xhr.upload.onprogress = (e) => {
                                 if (isUploadCancelled || isUploadPaused) return;
+                                const totalBytes = file.size > 0 ? file.size : (e.total || 1);
                                 const curTotal = currentOffset + e.loaded;
                                 activeUploadedBytes = curTotal;
-                                const pct = Math.min(100, Math.round((curTotal / file.size) * 100));
+                                const pct = Math.min(100, Math.round((curTotal / totalBytes) * 100));
                                 barFill.style.width = pct + '%';
                                 percentEl.innerText = pct + '%';
 
@@ -2945,6 +2957,11 @@ IOS_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
                             xhr.onerror = () => {
                                 currentUploadXhr = null;
+                                if (!isUploadCancelled && !isUploadPaused && retryCount < 2) {
+                                    retryCount++;
+                                    setTimeout(doSend, 300 * retryCount);
+                                    return;
+                                }
                                 if (!innerResolved) {
                                     innerResolved = true;
                                     resolve(false);
@@ -2966,7 +2983,7 @@ IOS_HTML_TEMPLATE = r"""<!DOCTYPE html>
                                 }
                             };
 
-                            let url = getTargetBaseUrl() + '/upload?filename=' + encodeURIComponent(file.name);
+                            let url = getTargetBaseUrl() + '/upload?filename=' + encodeURIComponent(file.name) + '&seq=' + activeUploadIndex;
                             if (currentOffset > 0) {
                                 url += '&offset=' + currentOffset + '&total=' + file.size + '&last=1';
                             }
@@ -2982,6 +2999,7 @@ IOS_HTML_TEMPLATE = r"""<!DOCTYPE html>
                         doSend();
                     });
 
+                    sentOnce = true;
                     if (isUploadCancelled) break;
                     if (isUploadPaused) {
                         while (isUploadPaused && !isUploadCancelled) {
@@ -2997,10 +3015,11 @@ IOS_HTML_TEMPLATE = r"""<!DOCTYPE html>
                         }
                     } else {
                         offset = file.size;
+                        fileSucceeded = true;
                     }
                 }
 
-                if (!isUploadCancelled && offset >= file.size) {
+                if (!isUploadCancelled && fileSucceeded) {
                     completedCount++;
                     showToast(`✅ (${completedCount}/${activeUploadFiles.length}) ${file.name} uploaded!`);
                     try {
@@ -3728,6 +3747,7 @@ class IPhonePortalHTTPHandler(BaseHTTPRequestHandler):
             else:
                 payload_len = content_len
 
+            was_unnamed_upload = (not raw_filename or raw_filename.lower() in ('upload.bin', 'blob', 'unnamed_upload.bin', 'archive.zip'))
             # Fallback extension if filename remains unspecified
             if not raw_filename or raw_filename.lower() in ('upload.bin', 'blob', 'unnamed_upload.bin'):
                 ct = ct_header.split(';')[0].strip().lower()
@@ -3819,8 +3839,47 @@ class IPhonePortalHTTPHandler(BaseHTTPRequestHandler):
                                 os.remove(part_path)
                             except Exception: pass
 
+                    # Auto-unpack multi-photo ZIP bundles sent by iOS Shortcuts 'Make Archive' (or ?unzip=1)
+                    ct_clean = ct_header.split(';')[0].strip().lower()
+                    should_auto_unzip = (
+                        query.get('unzip', ['0'])[0] == '1'
+                        or (
+                            query.get('keepzip', ['0'])[0] != '1'
+                            and was_unnamed_upload
+                            and (ct_clean in ('application/zip', 'application/x-zip-compressed') or final_path.lower().endswith('.zip'))
+                            and zipfile.is_zipfile(final_path)
+                        )
+                    )
+                    extracted_paths = []
+                    if should_auto_unzip and os.path.exists(final_path):
+                        try:
+                            with zipfile.ZipFile(final_path, 'r') as zf:
+                                for member in zf.infolist():
+                                    if member.is_dir():
+                                        continue
+                                    m_base = os.path.basename(member.filename.replace('\\', '/'))
+                                    if not m_base or m_base.startswith('._') or '__MACOSX' in member.filename:
+                                        continue
+                                    clean_m = sanitize_ntfs_filename(m_base)
+                                    out_p = os.path.join(recv_dir, clean_m)
+                                    m_stem, m_ext = os.path.splitext(clean_m)
+                                    mc = 1
+                                    while os.path.exists(out_p):
+                                        out_p = os.path.join(recv_dir, f"{m_stem} ({mc}){m_ext}")
+                                        mc += 1
+                                    with zf.open(member, 'r') as src_f, open(out_p, 'wb') as dst_f:
+                                        shutil.copyfileobj(src_f, dst_f, length=2 * 1024 * 1024)
+                                    extracted_paths.append(out_p)
+                            if extracted_paths:
+                                try: os.remove(final_path)
+                                except Exception: pass
+                                final_path = extracted_paths[-1]
+                        except Exception as uz_err:
+                            print(f"Auto-unzip skipped: {uz_err}")
+
                     if hasattr(self.app, "complete_ios_upload_progress"):
-                        self.app.complete_ios_upload_progress(os.path.basename(final_path), payload_len, start_time)
+                        disp_name = f"{len(extracted_paths)} files" if len(extracted_paths) > 1 else os.path.basename(final_path)
+                        self.app.complete_ios_upload_progress(disp_name, payload_len, start_time)
 
                     if is_android:
                         if hasattr(self.app, "on_android_receive_complete"):
@@ -3829,12 +3888,20 @@ class IPhonePortalHTTPHandler(BaseHTTPRequestHandler):
                         if hasattr(self.app, "on_ios_receive_complete"):
                             self.app.after(0, lambda p=final_path: self.app.on_ios_receive_complete(p))
 
-                    resp = json.dumps({"status": "ok", "filename": os.path.basename(final_path), "complete": True, "size": payload_len}).encode('utf-8')
+                    resp = json.dumps({
+                        "status": "ok",
+                        "filename": os.path.basename(final_path),
+                        "extracted_count": len(extracted_paths) if extracted_paths else 1,
+                        "complete": True,
+                        "size": payload_len
+                    }).encode('utf-8')
                 else:
                     resp = json.dumps({"status": "ok", "filename": os.path.basename(part_path), "offset": offset_val, "complete": False, "size": payload_len}).encode('utf-8')
+                self.close_connection = True
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
                 self.send_header('Content-Length', str(len(resp)))
+                self.send_header('Connection', 'close')
                 self.send_header('Access-Control-Allow-Origin', '*')
                 self.end_headers()
                 self.wfile.write(resp)
@@ -8329,10 +8396,10 @@ class AirBeamSenderApp(BaseTkApp):
 
         steps = [
             ("1.", "Point your iPhone Camera at the QR code (or click Copy Link below)."),
-            ("2.", "Tap the yellow banner: 'Open in Shortcuts'."),
-            ("3.", "Tap 'Add Shortcut' (Installs with zero security warnings!)."),
-            ("4.", "In Photos or Files, select any photo/video, tap Share ➡️ tap 'Air beam To Pc' ⚡!"),
-            ("5.", "Files beam instantly to this PC at 50-95+ MB/s!")
+            ("2.", "Tap 'Open in Shortcuts' ➡️ 'Add Shortcut'."),
+            ("3.", "For MULTI-PHOTO beaming: tap ••• on 'Air beam To Pc', add 'Make Archive' above 'Get Contents of URL', and change File to 'Archive'!"),
+            ("4.", "In Photos or Files, select 1 or 50+ photos/videos, tap Share ➡️ 'Air beam To Pc' ⚡!"),
+            ("5.", "AirBeam PC auto-unpacks all photos with original filenames at 50-95+ MB/s!")
         ]
         for num, txt in steps:
             row = tk.Frame(guide_box, bg="#1e293b")

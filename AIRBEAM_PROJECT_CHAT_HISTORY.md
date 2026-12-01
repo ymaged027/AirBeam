@@ -2043,3 +2043,23 @@ x_tools_card.
      * Defined `let uploadedFilesHistory = [];` and `function renderUploadedFiles()` in `IOS_HTML_TEMPLATE`, added `[i/N]` multi-file progress indicator, wrapped history updates in `try/catch`, and added `finally` cleanup (`filePicker.value = ''`, `releaseWakeLock()`).
      * Used millisecond timestamps and unique `.part` suffixes for single-shot uploads in `IPhonePortalHTTPHandler.do_POST()` to prevent collisions on rapid multi-photo batches.
      * Wrapped `downloadurl` inside `is.workflow.actions.repeat.each` in `generate_airbeam_shortcut()` and `desktop-sender/assets/AirBeam_Signed.shortcut`.
+
+
+25. **Fix: iOS Share Sheet Shortcut Multi-Photo Support (Auto-Unzip `Make Archive` Bundles), Web Portal Retry Hardening, & Start Menu Shortcut Fix**:
+   - **Forensic Diagnosis (`airbeam_sender.log` on `29/Nov/2026 23:41–23:44`)**:
+     * All 7 uploads (`POST /upload HTTP/1.1` with no `?filename=` query, saving `AirBeam_Beamed_<ms>.jpg`) came from the **iPhone Share Sheet Shortcut (`Air beam To Pc`)**, not the Web Portal.
+     * Because Apple sandboxes installed Shortcuts inside the iPhone's **Shortcuts** app and the iCloud link (`icloud.com/shortcuts/64fb6a...`) is a static server snapshot without a loop or archive step, `Get Contents of URL (Request Body: File = Shortcut Input)` coerces a multi-photo selection to `Shortcut Input[0]` (**only the first photo selected**).
+     * Additionally, `Start Menu\Programs\AirBeam.lnk` still pointed to the legacy v4.7 binary in `AppData\Local\Programs\AirBeam\AirBeam.exe`.
+   - **Resolutions**:
+     * Added automatic multi-photo `.zip` bundle extraction in `IPhonePortalHTTPHandler.do_POST()` (`/upload`): when the user adds `Make Archive` above `Get Contents of URL` (or passes `?unzip=1`), AirBeam automatically unpacks every photo/video directly into `Received_From_iPhone/` with its original `IMG_xxxx` filename (filtering `__MACOSX` / `._*` metadata).
+     * Hardened Web Portal `handleFileSelect()` with 2x automatic retry on transient iOS WebKit socket errors, `Connection: close` response headers on `/upload`, and `sentOnce` handling for 0-byte/lazy blobs.
+     * Added step-by-step 10-second multi-photo Shortcut instructions directly on the Web Portal Share Sheet card and PC Shortcut modal.
+     * Updated `Start Menu\Programs\AirBeam.lnk` to launch `C:\Users\youssef\WirelessFileTransfer-v3.0\AirBeam.exe`.
+
+
+26. **Fix: Restore App After Malwarebytes False-Positive Quarantine & Malwarebytes-Proof Shortcuts**:
+   - **Cause**: Malwarebytes' heuristic scanner quarantined the unsigned 34 KB C# launcher stub (`AirBeam.exe`) and removed the Desktop shortcut pointing to it.
+   - **Resolution**:
+     * Restored `AirBeam.exe` from Git (`git checkout -- AirBeam.exe`).
+     * Rebuilt Desktop (`AirBeam v6.0.lnk`, `AirBeam.lnk`) and Start Menu (`AirBeam.lnk`) shortcuts in `create_shortcut.ps1` to launch via Microsoft/PSF Authenticode-signed `pythonw.exe` with `desktop-sender\assets\airbeam.ico` so antivirus heuristics never quarantine the app or delete its shortcuts again.
+     * Added `Launch-AirBeam.bat` in the project root as a direct windowless backup launcher.
